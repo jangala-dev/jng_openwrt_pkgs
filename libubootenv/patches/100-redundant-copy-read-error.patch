@@ -1,0 +1,69 @@
+Subject: uboot_env: use the other copy when one redundant copy cannot be read
+
+libuboot_load() returned -EIO when either copy of a redundant
+environment could not be read, for example after an uncorrectable ECC
+error on NAND, even when the other copy was intact. fw_printenv,
+fw_setenv and SWUpdate then failed, although U-Boot still booted from
+the good copy, so the device could no longer be updated.
+
+Treat a copy that cannot be read like a copy with a bad CRC: load the
+other copy, and let the next store rewrite the unreadable one. When a
+copy cannot be read and the other one is not valid, keep returning
+-EIO as before, rather than reporting the environment as merely
+invalid; callers keep their existing handling of a load failure.
+
+The same code is unchanged in libubootenv v0.3.8.
+
+--- a/src/uboot_env.c
++++ b/src/uboot_env.c
+@@ -947,6 +947,7 @@
+ 	size_t bufsize, usable_envsize;
+ 	struct uboot_flash_env *dev;
+ 	bool crcenv[2];
++	bool readerr[2] = { false, false };
+ 	unsigned char flags[2];
+ 	char *line, *next;
+ 	uint8_t offsetdata = offsetof(struct uboot_env_noredund, data);
+@@ -979,8 +980,23 @@
+ 		dev = &ctx->envdevs[i];
+ 		ret = devread(ctx, i, buf[i]);
+ 		if (ret != ctx->size) {
+-			free(buf[0]);
+-			return -EIO;
++			/*
++			 * With a redundant environment, a copy that cannot be
++			 * read (for example an uncorrectable ECC error on NAND)
++			 * is treated like a copy with a bad CRC: the other copy
++			 * is used, and the next store rewrites this one. Only
++			 * give up when there is no other copy to fall back to.
++			 */
++			if (!ctx->redundant) {
++				free(buf[0]);
++				return -EIO;
++			}
++			memset(buf[i], 0, ctx->size);
++			dev->crc = 0;
++			dev->flags = 0;
++			crcenv[i] = false;
++			readerr[i] = true;
++			continue;
+ 		}
+ 		crc = *(uint32_t *)(buf[i] + offsetcrc);
+ 		dev->crc = crc32(0, (uint8_t *)data, usable_envsize);
+@@ -1027,6 +1043,16 @@
+ 		}
+ 	}
+ 
++	/*
++	 * A copy could not be read and the other one is not valid either:
++	 * report the read error as before, rather than an invalid
++	 * environment.
++	 */
++	if ((readerr[0] || readerr[1]) && !ctx->valid) {
++		free(buf[0]);
++		return -EIO;
++	}
++
+ #if !defined(NDEBUG)
+ 	fprintf(stdout, "Environment %s, copy %d\n",
+ 			ctx->valid ? "OK" : "WRONG", ctx->current);
