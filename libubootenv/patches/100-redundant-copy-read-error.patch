@@ -7,9 +7,10 @@ fw_setenv and SWUpdate then failed, although U-Boot still booted from
 the good copy, so the device could no longer be updated.
 
 Treat a copy that cannot be read like a copy with a bad CRC: load the
-other copy, and let the next store rewrite the unreadable one. Keep
-returning -EIO when there is no valid copy left, so that a store never
-replaces U-Boot's settings with an empty environment.
+other copy, and let the next store rewrite the unreadable one. When a
+copy cannot be read and the other one is not valid, keep returning
+-EIO as before, rather than reporting the environment as merely
+invalid; callers keep their existing handling of a load failure.
 
 The same code is unchanged in libubootenv v0.3.8.
 
@@ -55,8 +56,8 @@ The same code is unchanged in libubootenv v0.3.8.
  
 +	/*
 +	 * A copy could not be read and the other one is not valid either:
-+	 * report the read error as before, rather than an empty environment
-+	 * that a later store would write over U-Boot's settings.
++	 * report the read error as before, rather than an invalid
++	 * environment.
 +	 */
 +	if ((readerr[0] || readerr[1]) && !ctx->valid) {
 +		free(buf[0]);
