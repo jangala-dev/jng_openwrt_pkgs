@@ -1,0 +1,118 @@
+diff --git a/core/gbv2_package_policy.h b/core/gbv2_package_policy.h
+new file mode 100644
+--- /dev/null
++++ b/core/gbv2_package_policy.h
+@@ -0,0 +1,43 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef GBV2_PACKAGE_POLICY_H
++#define GBV2_PACKAGE_POLICY_H
++#include <stdio.h>
++#include <string.h>
++#include <stddef.h>
++#define GBV2_DESC_MAX 4096
++static inline int gbv2_hex(char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); }
++static inline int gbv2_alnum(char c) { return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
++/* Only the native OS package grammar is enabled in this release. */
++static inline int gbv2_package_policy(const char *raw, size_t len,
++    const char *set, const char *mode, const char *board, const char *revision, const char *key, int dry,
++    int no_transaction_marker, int no_state_marker)
++{
++    char version[65], digest[65], expected[GBV2_DESC_MAX];
++    const char *prefix = "software = {\n    version = \"";
++    const char *v, *q, *d;
++    size_t n, i;
++    int written;
++    if (!raw || !set || !mode || !board || !revision || !key || !len || len >= GBV2_DESC_MAX ||
++        memchr(raw, 0, len) || raw[len] != 0 || (strcmp(set, "getbox-v2-beta") || strcmp(board, "getbox-v2-beta") || strcmp(revision, "1.0"))) return -1;
++    if (strcmp(mode, "firmware-a") && strcmp(mode, "firmware-b")) return -1;
++    if (!dry && (strcmp(key, "/etc/swupdate-pub.pem") ||
++        !no_transaction_marker || !no_state_marker)) return -1;
++    if (strncmp(raw, prefix, strlen(prefix))) return -1;
++    v = raw + strlen(prefix); q = strchr(v, '\"');
++    if (!q || (n = (size_t)(q-v)) == 0 || n > 64 || !gbv2_alnum(*v)) return -1;
++    for (i=0; i<n; i++) if (!gbv2_alnum(v[i]) && !strchr("._+-", v[i])) return -1;
++    memcpy(version, v, n); version[n]=0;
++    d = strstr(q, "sha256 = \"");
++    if (!d) return -1;
++    d += strlen("sha256 = \"");
++    if (strlen(d) < 65 || d[64] != '\"') return -1;
++    for (i=0;i<64;i++) if (!gbv2_hex(d[i])) return -1;
++    memcpy(digest,d,64);digest[64]=0;
++        written = snprintf(expected,sizeof(expected),
++            "software = {\n    version = \"%s\";\n    hardware-compatibility: [ \"1.0\" ];\n    bootloader_transaction_marker = false;\n    bootloader_state_marker = false;\n    getbox-v2-beta: {\n"
++            "        firmware-%s: {\n            images: ({ filename = \"firmware.fit\"; device = \"ubi\";\n                volume = \"fw-%s\"; type = \"ubivol\";\n                installed-directly = true; sha256 = \"%s\"; });\n            bootenv: ({ name = \"upgrade_available\"; value = \"1\"; },\n                      { name = \"bootcount\"; value = \"0\"; },\n                      { name = \"swu_state\"; value = \"1\"; });\n        };\n"
++            "        firmware-%s: {\n            images: ({ filename = \"firmware.fit\"; device = \"ubi\";\n                volume = \"fw-%s\"; type = \"ubivol\";\n                installed-directly = true; sha256 = \"%s\"; });\n            bootenv: ({ name = \"upgrade_available\"; value = \"1\"; },\n                      { name = \"bootcount\"; value = \"0\"; },\n                      { name = \"swu_state\"; value = \"1\"; });\n        };\n"
++            "    };\n};\n", version,"a","a",digest,"b","b",digest);
++    return written >= 0 && (size_t)written == len && (size_t)written < sizeof(expected) && !memcmp(raw,expected,len) ? 0 : -1;
++}
++#endif
+diff --git a/core/parser.c b/core/parser.c
+index 4e9bc50..67d5206 100644
+--- a/core/parser.c
++++ b/core/parser.c
+@@ -19,6 +19,26 @@
+ #include "swupdate_crypto.h"
+ #include "swupdate_vars.h"
+ 
++#ifdef CONFIG_GBV2_PACKAGE_POLICY
++#include "gbv2_package_policy.h"
++static int gbv2_check_description(struct swupdate_cfg *sw, const char *path)
++{
++    char raw[GBV2_DESC_MAX];
++    FILE *fp = fopen(path, "rb");
++    size_t n;
++    int bad;
++    if (!fp) return -1;
++    n = fread(raw, 1, sizeof(raw), fp);
++    bad = ferror(fp) || n >= sizeof(raw);
++    if (fclose(fp)) bad = 1;
++    if (bad) return -1;
++    raw[n] = 0;
++    return gbv2_package_policy(raw, n, sw->parms.software_set,
++        sw->parms.running_mode, sw->hw.boardname, sw->hw.revision, sw->publickeyfname, sw->parms.dry_run,
++        sw->no_transaction_marker, sw->no_state_marker);
++}
++#endif
++
+ static parser_fn parsers[] = {
+ 	parse_cfg,
+ 	parse_json,
+@@ -180,9 +200,16 @@ int parse(struct swupdate_cfg *sw, const char *descfile)
+ 				   sw->forced_signer_name);
+ 	free(sigfile);
+ 
+-	if (ret)
+-		return ret;
+-
++	if (ret) {
++        ERROR("Signed update description authentication failed");
++        return ret;
++    }
++#ifdef CONFIG_GBV2_PACKAGE_POLICY
++    if (gbv2_check_description(sw, descfile)) {
++        ERROR("GBV2 package class, authority or description policy rejected");
++        return -EINVAL;
++    }
++#endif
+ #endif
+ 	char *errors[ARRAY_SIZE(parsers)] = {0};
+ 
+diff --git a/crypto/Kconfig b/crypto/Kconfig
+index 6ac8f79..63853d3 100644
+--- a/crypto/Kconfig
++++ b/crypto/Kconfig
+@@ -79,6 +79,14 @@ config GBV2_C1_RSAPSS
+ 	  Requires PSA Crypto and the Mbed TLS PK-to-PSA import API.
+ 	  This local product policy has no generic verifier fallback.
+ 
++config GBV2_PACKAGE_POLICY
++    bool "GBV2 canonical OS SWU package policy"
++    depends on GBV2_C1_RSAPSS && LIBCONFIG
++    default n
++    help
++      Restrict authenticated descriptions before parsing or executing hooks.
++      Local GBV2 development policy, not a generic SWUpdate restriction.
++
+ menu "CMS / PKCS#7 signature verification options"
+ 	depends on SIGALG_CMS
+ 

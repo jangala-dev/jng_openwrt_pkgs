@@ -1,0 +1,70 @@
+diff --git a/crypto/swupdate_rsa_verify_mbedtls.c b/crypto/swupdate_rsa_verify_mbedtls.c
+index 45750d4..0279f1c 100644
+--- a/crypto/swupdate_rsa_verify_mbedtls.c
++++ b/crypto/swupdate_rsa_verify_mbedtls.c
+@@ -24,6 +24,40 @@
+ 
+ static swupdate_dgst_lib	libs;
+ 
++/* Read only the expected signature length, and require EOF. */
++static int rsa_read_signature(const char *path, unsigned char *sig, size_t len)
++{
++	struct stat st;
++	unsigned char extra;
++	size_t off = 0;
++	ssize_t n;
++	int ret = -EIO;
++	int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
++
++	if (fd < 0)
++		return -errno;
++	if (fstat(fd, &st) || !S_ISREG(st.st_mode) ||
++	    st.st_size < 0 || (uintmax_t)st.st_size != len)
++		goto out;
++	while (off < len) {
++		n = read(fd, sig + off, len - off);
++		if (n < 0 && errno == EINTR)
++			continue;
++		if (n <= 0)
++			goto out;
++		off += n;
++	}
++	do {
++		n = read(fd, &extra, 1);
++	} while (n < 0 && errno == EINTR);
++	if (n == 0)
++		ret = 0;
++out:
++	if (close(fd) && !ret)
++		ret = -EIO;
++	return ret;
++}
++
+ /*
+  * mbedtls_md_file() is not public anymore since mbedTLS 4.0
+  */
+@@ -101,8 +135,15 @@ static int mbedtls_rsa_verify_file(void *ctx, const char *sigfile,
+ 		return error;
+ 	}
+ 
+-	error = read_file_into_buf(sigfile, &sigbuf, &sigbuf_len);
++	sigbuf_len = mbedtls_pk_get_len(&dgst->mbedtls_pk_context);
++	if (!sigbuf_len)
++		return -EINVAL;
++	sigbuf = malloc(sigbuf_len);
++	if (!sigbuf)
++		return -ENOMEM;
++	error = rsa_read_signature(sigfile, sigbuf, sigbuf_len);
+ 	if (error) {
++		free(sigbuf);
+ 		return error;
+ 	}
+ 
+@@ -140,6 +181,7 @@ static int mbedtls_rsa_dgst_init(struct swupdate_cfg *sw, const char *keyfile)
+ 	int error = mbedtls_pk_parse_public_keyfile(&dgst->mbedtls_pk_context, keyfile);
+ 	if (error) {
+ 		ERROR("mbedtls_pk_parse_public_keyfile: %d", error);
++		mbedtls_pk_free(&dgst->mbedtls_pk_context);
+ 		free(dgst);
+ 		return -EIO;
+ 	}

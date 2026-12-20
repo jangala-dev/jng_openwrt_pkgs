@@ -1,0 +1,148 @@
+diff --git a/crypto/Kconfig b/crypto/Kconfig
+index bc25114..6ac8f79 100644
+--- a/crypto/Kconfig
++++ b/crypto/Kconfig
+@@ -69,6 +69,16 @@ menu "Signature verification algorithm"
+ 		depends on SSL_IMPL_GPGME
+ endmenu
+ 
++config GBV2_C1_RSAPSS
++	bool "GBV2 strict C1 RSA-PSS verification (PSA Crypto)"
++	depends on SIGNED_IMAGES && SSL_IMPL_MBEDTLS && SIGALG_RSAPSS
++	depends on !SSL_IMPL_OPENSSL && !SSL_IMPL_WOLFSSL && !SIGALG_RAWRSA && !SIGALG_CMS && !SIGALG_GPG
++	default n
++	help
++	  Require RSA-4096 and PSA RSA-PSS SHA-256 with a digest-sized salt.
++	  Requires PSA Crypto and the Mbed TLS PK-to-PSA import API.
++	  This local product policy has no generic verifier fallback.
++
+ menu "CMS / PKCS#7 signature verification options"
+ 	depends on SIGALG_CMS
+ 
+diff --git a/crypto/gbv2_c1_psa.h b/crypto/gbv2_c1_psa.h
+new file mode 100644
+index 0000000..ddf6295
+--- /dev/null
++++ b/crypto/gbv2_c1_psa.h
+@@ -0,0 +1,48 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef GBV2_C1_PSA_H
++#define GBV2_C1_PSA_H
++#include <errno.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <mbedtls/pk.h>
++#include <psa/crypto.h>
++
++#define GBV2_C1_RSA_BITS 4096
++#define GBV2_C1_SIG_BYTES 512
++#define GBV2_C1_HASH_BYTES 32
++#define GBV2_C1_ALG PSA_ALG_RSA_PSS(PSA_ALG_SHA_256)
++
++/* Import a volatile, verification-only key, with no ANY_SALT permission.
++ * PSA RSA-PSS specifies MGF1 using the message digest and a digest-sized salt.
++ * No legacy PK verify fallback is permitted. */
++static inline int gbv2_c1_verify(mbedtls_pk_context *pk,
++    const unsigned char *hash, size_t hash_len,
++    const unsigned char *sig, size_t sig_len)
++{
++    psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
++    mbedtls_svc_key_id_t key = MBEDTLS_SVC_KEY_ID_INIT;
++    psa_status_t status;
++    int ret;
++
++    if (!pk || !hash || !sig || hash_len != GBV2_C1_HASH_BYTES ||
++        sig_len != GBV2_C1_SIG_BYTES ||
++        mbedtls_pk_get_type(pk) != MBEDTLS_PK_RSA ||
++        mbedtls_pk_get_bitlen(pk) != GBV2_C1_RSA_BITS)
++        return -EINVAL;
++    if (psa_crypto_init() != PSA_SUCCESS)
++        return -EIO;
++    psa_set_key_type(&attr, PSA_KEY_TYPE_RSA_PUBLIC_KEY);
++    psa_set_key_bits(&attr, GBV2_C1_RSA_BITS);
++    psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_VERIFY_HASH);
++    psa_set_key_algorithm(&attr, GBV2_C1_ALG);
++    ret = mbedtls_pk_import_into_psa(pk, &attr, &key);
++    psa_reset_key_attributes(&attr);
++    if (ret)
++        return -EIO;
++    status = psa_verify_hash(key, GBV2_C1_ALG, hash, hash_len,
++                             sig, sig_len);
++    if (psa_destroy_key(key) != PSA_SUCCESS)
++        return -EIO;
++    return status == PSA_SUCCESS ? 0 : -EACCES;
++}
++#endif
+diff --git a/crypto/swupdate_rsa_verify_mbedtls.c b/crypto/swupdate_rsa_verify_mbedtls.c
+index 0279f1c..22854ba 100644
+--- a/crypto/swupdate_rsa_verify_mbedtls.c
++++ b/crypto/swupdate_rsa_verify_mbedtls.c
+@@ -18,6 +18,9 @@
+ #include "swupdate.h"
+ #include "swupdate_crypto.h"
+ #include "swupdate_mbedtls.h"
++#ifdef CONFIG_GBV2_C1_RSAPSS
++#include "gbv2_c1_psa.h"
++#endif
+ 
+ #define MODNAME	"mbedtlsRSA"
+ #define MODNAME_PSS	"mbedtlsRSAPSS"
+@@ -102,7 +105,11 @@ static int mbedtls_rsa_verify_file(void *ctx, const char *sigfile,
+ 	uint8_t hash_computed[32];
+ 	const mbedtls_md_info_t *md_info;
+ 	bool pss = get_dgstlib() && !strcmp(get_dgstlib(), MODNAME_PSS);
+-#if MBEDTLS_VERSION_NUMBER >= 0x04000000
++#ifdef CONFIG_GBV2_C1_RSAPSS
++	if (!pss || mbedtls_pk_get_type(&dgst->mbedtls_pk_context) != MBEDTLS_PK_RSA ||
++	    mbedtls_pk_get_bitlen(&dgst->mbedtls_pk_context) != GBV2_C1_RSA_BITS)
++		return -EINVAL;
++#elif MBEDTLS_VERSION_NUMBER >= 0x04000000
+ 	/* PSS uses MGF1 with the same hash and accepts any salt length */
+ 	mbedtls_pk_sigalg_t sigalg = pss ? MBEDTLS_PK_SIGALG_RSA_PSS :
+ 		MBEDTLS_PK_SIGALG_RSA_PKCS1V15;
+@@ -147,6 +154,10 @@ static int mbedtls_rsa_verify_file(void *ctx, const char *sigfile,
+ 		return error;
+ 	}
+ 
++#ifdef CONFIG_GBV2_C1_RSAPSS
++	int ret = gbv2_c1_verify(&dgst->mbedtls_pk_context, hash_computed,
++				sizeof(hash_computed), sigbuf, sigbuf_len);
++#else
+ 	int ret = mbedtls_pk_verify_ext(
+ #if MBEDTLS_VERSION_NUMBER >= 0x04000000
+ 		sigalg,
+@@ -156,6 +167,7 @@ static int mbedtls_rsa_verify_file(void *ctx, const char *sigfile,
+ 		&dgst->mbedtls_pk_context, mbedtls_md_get_type(md_info),
+ 		hash_computed, sizeof(hash_computed),
+ 		sigbuf, sigbuf_len);
++#endif
+ 	free(sigbuf);
+ 	return ret;
+ }
+@@ -170,7 +182,11 @@ static int mbedtls_rsa_dgst_init(struct swupdate_cfg *sw, const char *keyfile)
+ 	}
+ 
+ #ifdef CONFIG_SIGNED_IMAGES
++#ifdef CONFIG_GBV2_C1_RSAPSS
++	if (psa_crypto_init() != PSA_SUCCESS) {
++#else
+ 	if (swupdate_mbedtls_psa_init()) {
++#endif
+ 		ERROR("psa_crypto_init failed");
+ 		free(dgst);
+ 		return -EFAULT;
+@@ -185,6 +201,14 @@ static int mbedtls_rsa_dgst_init(struct swupdate_cfg *sw, const char *keyfile)
+ 		free(dgst);
+ 		return -EIO;
+ 	}
++#ifdef CONFIG_GBV2_C1_RSAPSS
++	if (mbedtls_pk_get_type(&dgst->mbedtls_pk_context) != MBEDTLS_PK_RSA ||
++	    mbedtls_pk_get_bitlen(&dgst->mbedtls_pk_context) != GBV2_C1_RSA_BITS) {
++		mbedtls_pk_free(&dgst->mbedtls_pk_context);
++		free(dgst);
++		return -EINVAL;
++	}
++#endif
+ #endif
+ 
+ 	sw->dgst = dgst;

@@ -1,0 +1,16 @@
+Subject: Avoid redefining lua_isinteger with OpenWrt Lua integer API
+
+OpenWrt Lua exposes LUA_TINT and lua_isinteger even with its older
+LUA_VERSION_NUM. Keep the fallback for unmodified older Lua.
+
+--- a/include/lua_util.h
++++ b/include/lua_util.h
+@@ -39,7 +39,7 @@
+ 
+ #define lua_exit(L) lua_close((lua_State *)L)
+ 
+-#if !defined(LUA_VERSION_NUM) || LUA_VERSION_NUM  < 503
++#if (!defined(LUA_VERSION_NUM) || LUA_VERSION_NUM < 503) && !defined(LUA_TINT)
+ static inline int lua_isinteger (lua_State *L, int index) {
+   if (lua_type(L, index) == LUA_TNUMBER) {
+     lua_Number n = lua_tonumber(L, index);

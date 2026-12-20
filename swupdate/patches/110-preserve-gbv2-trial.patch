@@ -1,0 +1,73 @@
+Subject: [PATCH] hawkbit: preserve GBV2 trials and report only the original action
+
+--- a/suricatta/server_hawkbit.c
++++ b/suricatta/server_hawkbit.c
+@@ -759,6 +759,10 @@
+ 
+ static server_op_res_t server_has_pending_action(int *action_id)
+ {
++	/* Only local health confirmation may settle a durable OS trial. */
++	update_state_t persistent = get_state();
++	if (persistent == STATE_INSTALLED || persistent == STATE_ERROR)
++		return SERVER_OK;
+ 
+ 	channel_data_t channel_data = channel_data_defaults;
+ 	const char *update_action = NULL;
+@@ -903,7 +907,7 @@
+ 
+ server_op_res_t server_handle_initial_state(update_state_t stateovrrd)
+ {
+-	int action_id;
++	int action_id = -1, server_action_id = -1;
+ 	update_state_t state = STATE_OK;
+ 	if (stateovrrd != STATE_NOT_AVAILABLE) {
+ 		state = stateovrrd;
+@@ -922,10 +926,8 @@
+ 	const char *reply_message;
+ 	switch (state) {
+ 	case STATE_INSTALLED:
+-		reply_result = reply_status_result_finished.none;
+-		reply_execution = reply_status_execution.proceeding;
+-		reply_message = "Update Installed, Testing Pending.";
+-		break;
++		/* Only the local health service may settle an armed trial. */
++		return SERVER_EAGAIN;
+ 	case STATE_TESTING:
+ 		reply_result = reply_status_result_finished.success;
+ 		reply_execution = reply_status_execution.closed;
+@@ -951,7 +953,7 @@
+ 
+ 	channel_data_t channel_data = channel_data_defaults;
+ 	result = server_get_deployment_info(server_hawkbit.channel,
+-						    &channel_data, &action_id);
++						    &channel_data, &server_action_id);
+ 	if (channel_data.json_reply &&
+ 	    json_object_put(channel_data.json_reply) != JSON_OBJECT_FREED) {
+ 		ERROR("JSON object should be freed but was not.");
+@@ -966,11 +968,21 @@
+ 		return SERVER_EAGAIN;
+ 	}
+ 
+-	result = handle_feedback(action_id, result, state, reply_result,
+-				 reply_execution, 1, &reply_message);
+-
+-	if (result != SERVER_UPDATE_AVAILABLE)
+-		return result;
++	/* A successful DDI lookup may show withdrawal or replacement of
++	 * the original deployment. Never report against its replacement.
++	 * Retain the durable result after transport or parse errors. */
++	if (result == SERVER_NO_UPDATE_AVAILABLE ||
++	    (result == SERVER_UPDATE_AVAILABLE && server_action_id > 0 &&
++	     server_action_id != action_id)) {
++		INFO("Original GBV2 deployment is no longer active; settling local report");
++	} else {
++		if (result != SERVER_UPDATE_AVAILABLE || server_action_id <= 0)
++			return SERVER_EAGAIN;
++		result = handle_feedback(action_id, result, state, reply_result,
++					 reply_execution, 1, &reply_message);
++		if (result != SERVER_UPDATE_AVAILABLE)
++			return result;
++	}
+ 
+ 	/* NOTE (Re-)setting STATE_KEY=STATE_OK == '0' instead of deleting it
+ 	 *      as it may be required for the switchback/recovery U-Boot logics.

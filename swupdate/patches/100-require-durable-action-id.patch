@@ -1,0 +1,121 @@
+Subject: hawkbit: require a durable action identity before installation and feedback
+
+GBV2 requires feedback to refer to the action actually installed. Do not
+fall back to the server action if the local identity is absent or invalid.
+Do not write variables into a failed or invalid environment. Reset state
+before deleting the action ID so an interrupted reset retains the identity.
+The operational service must still gate pending trials and qualify cancellation.
+
+--- a/suricatta/server_hawkbit.c
++++ b/suricatta/server_hawkbit.c
+@@ -13,6 +13,7 @@
+ #include <getopt.h>
+ #include <assert.h>
+ #include <errno.h>
++#include <limits.h>
+ #include <json-c/json.h>
+ #include <generated/autoconf.h>
+ #include <util.h>
+@@ -879,30 +880,23 @@
+ 
+ static void get_action_id_from_env(int *action_id)
+ {
+-	/*
+-	 * Retrieve the action_id if SWUpdate stored it
+-	 * during the update
+-	 * The current action_id on the server can be different if the operator
+-	 * cancelled a rollout and started a new one while SWUpdate was
+-	 * restarting.
+-	 * Get the acction_id that corresponds to the done update if it was
+-	 * stored.
+-	 */
++	/* Do not substitute an unrelated server action for a lost identity. */
++	*action_id = -1;
+ 	char *action_str = swupdate_vars_get("action_id", NULL);
+ 	if (!action_str) {
+-		WARN("Action id not in env: action from server sent, possible mismatch ");
++		WARN("Missing stored action_id");
+ 		return;
+ 	}
+-	int tmp = ustrtoull(action_str, NULL, 10);
+-	if (errno)
+-		WARN("action_id %s: ustrtoull failed",
+-		     action_str);
+-	/*
+-	 * action_id = 0 is invalid, then check it
+-	 */
+-	if (tmp > 0) {
+-		*action_id = tmp;
++
++	char *end;
++	errno = 0;
++	unsigned long id = strtoul(action_str, &end, 10);
++	if (*action_str && strspn(action_str, "0123456789") == strlen(action_str) &&
++	    !errno && !*end && id > 0 && id <= INT_MAX) {
++		*action_id = (int)id;
+ 		TRACE("Retrieve action_id from previous run: %d", *action_id);
++	} else {
++		WARN("Invalid stored action_id");
+ 	}
+ 	free(action_str);
+ }
+@@ -967,17 +961,16 @@
+ 	 * Get action_id from env, if any
+ 	 */
+ 	get_action_id_from_env(&action_id);
++	if (result == SERVER_UPDATE_AVAILABLE && action_id <= 0) {
++		ERROR("Cannot associate persistent update state with its original action");
++		return SERVER_EAGAIN;
++	}
+ 
+ 	result = handle_feedback(action_id, result, state, reply_result,
+ 				 reply_execution, 1, &reply_message);
+ 
+ 	if (result != SERVER_UPDATE_AVAILABLE)
+ 		return result;
+-
+-	/*
+-	 * Everything fine, reset action_id if any
+-	 */
+-	swupdate_vars_set("action_id", NULL, NULL);
+ 
+ 	/* NOTE (Re-)setting STATE_KEY=STATE_OK == '0' instead of deleting it
+ 	 *      as it may be required for the switchback/recovery U-Boot logics.
+@@ -987,6 +980,9 @@
+ 		      "storage.\n");
+ 		return result;
+ 	}
++	/* Keep the identity until the result state has been durably reset. */
++	if (swupdate_vars_set("action_id", NULL, NULL))
++		WARN("Could not clear the completed action ID");
+ 	return SERVER_OK;
+ }
+ 
+@@ -1250,8 +1246,10 @@
+ 		ERROR("OOM reached when saving action_id");
+ 		return SERVER_EERR;
+ 	}
+-	if (swupdate_vars_set("action_id", action_id_str, NULL)) {
+-		WARN("Action_id cannot be stored, do yourself");
++	if (action_id <= 0 || swupdate_vars_set("action_id", action_id_str, NULL)) {
++		ERROR("Cannot store a valid action ID; refusing installation");
++		free(action_id_str);
++		return SERVER_EERR;
+ 	}
+ 	free(action_id_str);
+ 
+--- a/core/swupdate_vars.c
++++ b/core/swupdate_vars.c
+@@ -56,8 +56,10 @@
+ 	}
+ 	*ctx = nsctx;
+ 
+-	if (libuboot_open(*ctx) < 0) {
+-		WARN("Cannot read environment, maybe still empty ?");
++	ret = libuboot_open(*ctx);
++	if (ret < 0) {
++		ERROR("Cannot read valid SWUpdate variable environment");
++		return ret;
+ 	}
+ 
+ 	return 0;
